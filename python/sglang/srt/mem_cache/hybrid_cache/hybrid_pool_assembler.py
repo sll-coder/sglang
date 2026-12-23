@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
+    DevicePoolInfo,
     IndexKeyLayout,
     MHABufferInfo,
     MLABufferInfo,
@@ -29,6 +30,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv import HostPoolOptions
+from sglang.srt.mem_cache.mamba_checkpoint_pool import MambaCheckpointPool
 from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4PagedHostPool,
     DeepSeekV4StateHostPool,
@@ -63,7 +65,6 @@ from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4PagedBufferInfo
-    from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
     from sglang.srt.mem_cache.hicache_key_scheme import UnifiedPoolPlan
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -93,6 +94,12 @@ def _evict_swa_for_device_alloc(cache: UnifiedRadixCache, required_size: int) ->
 def _evict_mamba_for_device_alloc(cache: UnifiedRadixCache, required_size: int) -> None:
     from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
+    state = getattr(cache.token_to_kv_pool_allocator, "state", None)
+    if isinstance(getattr(state, "ckpt_pool", None), MambaCheckpointPool):
+        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+
+        cache.evict(EvictParams(num_tokens=0, mamba_num=required_size))
+        return
     cache.evict_for_alloc(KVDemand(state_slots=required_size))
 
 
@@ -1453,7 +1460,7 @@ def build_mamba_host_pool(
         draft_buffer_infos.append(draft_info.buffer_info)
     from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
 
-    return MambaPoolHost(
+    host = MambaPoolHost(
         pool_info.buffer_info,
         mamba_host_ratio(get_memory().hicache_ratio),
         host_size,
@@ -1462,12 +1469,62 @@ def build_mamba_host_pool(
         allocator_type=_get_allocator_type(),
         layout=layout,
     )
+    if isinstance(mamba_pool, MambaCheckpointPool):
+        host.checkpoint_storage_tag = _checkpoint_storage_tag(mamba_pool, pool_info)
+    return host
 
 
 def _mamba_info(mamba_pool) -> DevicePoolInfo:
     (info,) = mamba_pool.get_device_pool_infos()
     info.buffer_info.validate(layer_ids=info.layer_ids)
     return info
+
+
+def _mamba_host_inputs(params, mamba_pool):
+    info = _mamba_info(mamba_pool)
+    state = getattr(params.token_to_kv_pool_allocator, "state", None)
+    checkpoint = getattr(state, "ckpt_pool", None)
+    if not isinstance(checkpoint, MambaCheckpointPool):
+        return mamba_pool, info
+    if params.mtp_draft_mamba_pools:
+        raise ValueError("Mamba checkpoint HiCache does not support draft state")
+    packed = checkpoint.hicache_buffers()
+    active = info.buffer_info.extra_checkpoint_buffers
+
+    def layout(buffers):
+        return [(t.shape[1:], t.dtype) for t in buffers]
+
+    if layout(active) != layout(packed.extra_checkpoint_buffers):
+        raise ValueError("Mamba checkpoint side state layout mismatch")
+    packed.validate(layer_ids=info.layer_ids)
+    return checkpoint, DevicePoolInfo(
+        pool_name=info.pool_name,
+        indices_from_pool=info.indices_from_pool,
+        layer_ids=info.layer_ids,
+        buffer_info=packed,
+    )
+
+
+def _checkpoint_storage_tag(pool, info):
+    """Isolate KV and Mamba files together. Slot capacity is local to each worker."""
+    import hashlib
+    import sys
+
+    b = info.buffer_info
+    fmt = "nvfp4" if pool.codec else "int8"
+    schema = (
+        sys.byteorder,
+        tuple(info.layer_ids),
+        pool.codec.shape if pool.codec else None,
+        tuple((str(t.dtype), tuple(t.shape[2:])) for t in (b.temporal, *b.conv)),
+        tuple(pool.ple.conv.layer_map) if pool.ple else (),
+        tuple((str(t.dtype), tuple(t.shape[1:])) for t in b.extra_checkpoint_buffers),
+    )
+    if not pool.codec and pool.temporal.scale.dtype != b.conv[0].dtype:
+        # A transfer view can hide the original scale precision from the tag.
+        schema += (str(pool.temporal.scale.dtype),)
+    tag = hashlib.sha256(repr(schema).encode()).hexdigest()[:32]
+    return f"mamba_{fmt}_v1_{tag}"
 
 
 def _mamba_layer_mapping(info: DevicePoolInfo, start_layer: int) -> dict[int, int]:
@@ -1487,7 +1544,11 @@ def _mamba_entry(
     device_evict_fn: Optional[Callable[[int], Any]],
 ) -> PoolEntry:
     drafts = params.mtp_draft_mamba_pools
-    allocator = params.token_to_kv_pool_allocator.state_slots
+    allocator = (
+        mamba_pool
+        if isinstance(mamba_pool, MambaCheckpointPool)
+        else params.token_to_kv_pool_allocator.state_slots
+    )
     return build_pool_entry(
         name=PoolName.MAMBA,
         host_pool=build_mamba_host_pool(
@@ -1533,7 +1594,7 @@ def build_hybrid_mamba_stack(
     then the Mamba state pool, which keeps its own host path.
 
     ``kv_pool`` is the hybrid pool or its full-attention KV child."""
-    mamba_info = _mamba_info(mamba_pool)
+    mamba_pool, mamba_info = _mamba_host_inputs(params, mamba_pool)
     mamba_layer_mapping = _mamba_layer_mapping(mamba_info, start_layer)
     transfer_layer_id_max = (
         max(full_layer_mapping.keys() | mamba_layer_mapping.keys()) + 1
@@ -1608,7 +1669,7 @@ def build_hybrid_mamba_swa_stack(
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
 ) -> tuple[HostPoolGroup, HybridCacheController]:
-    mamba_info = _mamba_info(mamba_pool)
+    mamba_pool, mamba_info = _mamba_host_inputs(params, mamba_pool)
     mamba_layer_mapping = _mamba_layer_mapping(mamba_info, start_layer)
     transfer_layer_id_max = (
         max(

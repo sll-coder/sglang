@@ -514,6 +514,57 @@ class MambaCheckpointPool:
             "total": qdata + scale + conv + slots * ple_bytes_per_slot,
         }
 
+    @property
+    def host_capacity_tokens(self) -> int:
+        # The sentinel row is not part of the allocatable device capacity.
+        return self.num_slots
+
+    @property
+    def host_capacity_bytes(self) -> int:
+        return self.mem_usage_bytes() // (self.num_slots + 1) * self.num_slots
+
+    def hicache_buffers(self):
+        """Expose checkpoint-indexed layers to the existing page-first DMA path.
+
+        Each NVFP4 row already includes the FP8 blocks and FP32 scale. INT8
+        stores its per-channel scales separately, with the same layer and
+        checkpoint axes as the native convolution history.
+        """
+        from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
+
+        conv = tuple(self.conv)
+        if isinstance(self.temporal, Nvfp4CheckpointStore):
+            temporal = self.temporal.packed
+        else:
+            temporal = self.temporal.qdata
+            # Host conv buffers share one dtype. Alias mixed-precision scales
+            # as raw rows for DMA, without numerically casting the scales.
+            scale = self.temporal.scale
+            if scale.dtype != conv[0].dtype:
+                scale = scale.view(conv[0].dtype)
+            conv += (scale,)
+        extra = ()
+        if self.ple is not None:
+            extra = tuple(
+                tensor
+                for pool in (self.ple.conv, self.ple.ngram)
+                for _, tensor, _, _ in pool.iter_transfer_state_entries()
+            )
+        info = MambaStateBufferInfo(
+            temporal=temporal, conv=conv, extra_checkpoint_buffers=extra
+        )
+        info.validate()
+        return info
+
+    def get_contiguous_buf_infos(self):
+        info = self.hicache_buffers()
+        rows = [layer for t in (*info.conv, info.temporal) for layer in t.unbind(0)]
+        return (
+            [layer.data_ptr() for layer in rows],
+            [layer.nbytes for layer in rows],
+            [layer[0].nbytes for layer in rows],
+        )
+
     def mem_usage_bytes(self) -> int:
         conv_bytes = sum(c.numel() * c.element_size() for c in self.conv)
         return (

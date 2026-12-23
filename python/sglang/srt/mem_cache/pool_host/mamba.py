@@ -59,6 +59,7 @@ _XPU_STACK_CHUNK_BYTES = 256 << 20
 
 
 class MambaPoolHost(HostKVCache):
+    checkpoint_storage_tag: str | None = None
     mtp_draft_buffer_infos: tuple[MambaStateBufferInfo, ...] = ()
 
     if _is_xpu:

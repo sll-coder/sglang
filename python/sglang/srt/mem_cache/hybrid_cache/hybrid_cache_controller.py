@@ -541,6 +541,16 @@ class HybridCacheController(BaseHiCacheController):
         storage_backend_extra_config: Optional[dict] = None,
         host_pools: Optional[list[PoolEntry]] = None,
     ):
+        # A storage backend can be attached after startup. Apply the same
+        # layout namespace and backend constraint on every attachment.
+        mamba = self.mem_pool_host.entry_map.get(PoolName.MAMBA)
+        tag = (
+            getattr(mamba.host_pool, "checkpoint_storage_tag", None) if mamba else None
+        )
+        if tag:
+            if storage_backend != "file":
+                raise ValueError("Compressed Mamba checkpoints require file storage")
+            model_name = f"{model_name or ''}_{tag}"
         if any(
             isinstance(entry.host_pool, UnifiedPageEnvelopeHostPool)
             for entry in self.mem_pool_host.entry_map.values()

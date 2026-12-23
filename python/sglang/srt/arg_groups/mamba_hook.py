@@ -116,15 +116,22 @@ def handle_int8_mamba_checkpoint(server_args: Any):
     if fmt is None:
         return
 
-    # The host-offload path (enabled by --enable-hierarchical-cache) and
-    # custom radix-cache backends are NOT checkpoint-aware yet: reject up front
-    # rather than silently corrupting state.
     if cfg.enable_hierarchical_cache:
-        raise ValueError(
-            f"--mamba-checkpoint-format={fmt} is not supported together with "
-            "--enable-hierarchical-cache: the host-offload path "
-            "is not checkpoint-aware. Disable one of them."
-        )
+        # Reuse the built-in page-first L2 transfer path. File storage gets a
+        # versioned key before changing the Mamba page bytes on disk.
+        if (
+            cfg.hicache_storage_backend not in (None, "file")
+            or cfg.hicache_host_memory_mode == "buffer_only"
+        ):
+            raise ValueError(
+                "Compressed Mamba HiCache requires host caching with optional file storage."
+            )
+        if cfg.speculative_algorithm is not None or cfg.disaggregation_mode != "null":
+            raise ValueError(
+                "Compressed Mamba HiCache requires non-speculative, non-disaggregated serving."
+            )
+        if cfg.hicache_io_backend not in ("kernel", "direct"):
+            raise ValueError("Unsupported Mamba checkpoint HiCache I/O backend")
     if cfg.radix_cache_backend is not None:
         raise ValueError(
             f"--mamba-checkpoint-format={fmt} only supports the built-in mamba "

@@ -2986,10 +2986,14 @@ class UnifiedRadixCache(BasePrefixCache):
         }
         success = False
         try:
+            # Both tree cores use the optional request to build a second
+            # Mamba copy into a private active slot. Compressed rows go only
+            # to the checkpoint slot. The runner later decodes them for CoW.
+            packed = any(p.mamba_checkpoint_node is not None for p in preps.values())
             success = self._load_back_transfers(
                 node_id=node_id,
                 mem_quota=mem_quota,
-                req=req,
+                req=None if packed else req,
                 result=result,
                 ancestor_lock_params=ancestor_lock_params,
                 host_anchor_params=host_anchor_params,

@@ -1331,17 +1331,18 @@ class MambaComponent(TreeComponent):
         *,
         req: Optional[Req] = None,
     ) -> PrepareLoadBackResult:
-        if (
-            req is None
-            or req.kv.holds_mamba
-            or not self.tree_core.component_has_host_value_only(
-                node_id, self.component_type
-            )
+        if req is None or not self.tree_core.component_has_host_value_only(
+            node_id, self.component_type
         ):
             return PrepareLoadBackResult()
-        dst = self._alloc_request_state_slot(req)
-        assert dst is not None, "Cannot alloc mamba for load_back"
-        return PrepareLoadBackResult(allocated_mamba_slot=dst)
+        dst = None
+        if not req.kv.holds_mamba:
+            dst = self._alloc_request_state_slot(req)
+            assert dst is not None, "Cannot alloc mamba for load_back"
+        return PrepareLoadBackResult(
+            allocated_mamba_slot=dst,
+            mamba_checkpoint_node=node_id if self.quantizes_checkpoints else None,
+        )
 
     def _alloc_request_state_slot(self, req: Req) -> Optional[torch.Tensor]:
         storage, sub_pool = self._state()
@@ -1359,6 +1360,16 @@ class MambaComponent(TreeComponent):
         if req is None:
             return
         if success:
+            if prep.mamba_checkpoint_node is not None:
+                # The node is locked through the load receipt. Replay the normal
+                # L1 copy-on-write, mapping checkpoint slots to active slots.
+                src = self.tree_core.get_component_device_value(
+                    prep.mamba_checkpoint_node, self.component_type
+                )
+                assert src is not None, "Packed Mamba load did not materialize its node"
+                req.kv.mamba_cow_src_index = src
+                req.kv.mamba_needs_clear = False
+                return
             # A host checkpoint may have filled a slot kept from an earlier
             # match. A KV-only load must preserve a pending device copy.
             if req.mamba_host_hit_length > 0 and req.kv.holds_mamba:

@@ -30,6 +30,7 @@ struct MambaTransferParams {
   int64_t num_layers;
 };
 
+template <bool kAlignHostReads>
 __global__
 __launch_bounds__(kBlockSize, 1) void transfer_mamba_load_kernel(const __grid_constant__ MambaTransferParams params) {
   const int tid = threadIdx.x;
@@ -42,7 +43,17 @@ __launch_bounds__(kBlockSize, 1) void transfer_mamba_load_kernel(const __grid_co
 
     char* dst = params.dst_base + dst_page * params.item_size;
 
-    const int64_t base = static_cast<int64_t>(tid) * kBytesPerThreadPerStep;
+    int64_t base = static_cast<int64_t>(tid) * kBytesPerThreadPerStep;
+    if constexpr (kAlignHostReads) {
+      // A packed row may end with a 16-byte scale region. Peel at most
+      // seven uint4 vectors to start the long host reads on a 128-B boundary.
+      const int64_t prefix = -reinterpret_cast<uintptr_t>(src) & 127;
+      if (base < prefix && base < params.item_size) {
+        const uint4 head = device::details::load_nc(reinterpret_cast<const uint4*>(src + base));
+        device::details::store_nc(reinterpret_cast<uint4*>(dst + base), head);
+      }
+      base += prefix;
+    }
     if (base < params.item_size) {
       uint4 v_cur = device::details::load_nc(reinterpret_cast<const uint4*>(src + base));
       int64_t off;
@@ -130,7 +141,12 @@ struct TransferMambaKernel {
         .num_layers = 1,
     };
 
-    LaunchKernel(grid, kBlockSize, device)(transfer_mamba_load_kernel, params);
+    // Keep aligned BF16, INT8 and convolution transfers on the original loop.
+    if (item_size % 128 == 0) {
+      LaunchKernel(grid, kBlockSize, device)(transfer_mamba_load_kernel<false>, params);
+    } else {
+      LaunchKernel(grid, kBlockSize, device)(transfer_mamba_load_kernel<true>, params);
+    }
   }
 
   // Backup: layer_first -> page_first (all layers at once)

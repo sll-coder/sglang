@@ -27,6 +27,140 @@ def _cuda_supports_fp8() -> bool:
 
 
 class TestNvfp4CheckpointCodecCPU(unittest.TestCase):
+    def test_hicache_assembler_projects_the_checkpoint_slot_space(self):
+        from sglang.srt.mem_cache.device_pool_info import (
+            DevicePoolInfo,
+            MambaStateBufferInfo,
+        )
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+            _checkpoint_storage_tag,
+            _mamba_host_inputs,
+            _mamba_layer_mapping,
+        )
+
+        dtype = torch.bfloat16
+        src = DevicePoolInfo(
+            pool_name=PoolName.MAMBA,
+            indices_from_pool=PoolName.MAMBA,
+            layer_ids=(2, 5),
+            buffer_info=MambaStateBufferInfo(
+                temporal=torch.empty(2, 3, 4, 32, 64, dtype=dtype),
+                conv=(torch.empty(2, 3, 24, 3, dtype=dtype),),
+            ),
+        )
+        active = SimpleNamespace(get_device_pool_infos=lambda: (src,))
+        state = SimpleNamespace(ckpt_pool=None)
+        params = SimpleNamespace(
+            mtp_draft_mamba_pools=(),
+            token_to_kv_pool_allocator=SimpleNamespace(state=state),
+        )
+        self.assertIs(_mamba_host_inputs(params, active)[0], active)
+        for codec in (None, MambaStateCodec("nvfp4", (4, 32, 64), dtype)):
+            pool = MambaCheckpointPool(
+                num_layers=2,
+                num_slots=11,
+                num_heads=4,
+                head_v_dim=32,
+                head_k_dim=64,
+                conv_shapes=[(24, 3)],
+                conv_dtype=dtype,
+                temporal_dtype=dtype,
+                device="cpu",
+                codec=codec,
+            )
+            state.ckpt_pool = pool
+            picked, info = _mamba_host_inputs(params, active)
+            self.assertIs(picked, pool)
+            tag = _checkpoint_storage_tag(pool, info)
+            self.assertIn("nvfp4_v1" if codec else "int8_v1", tag)
+            self.assertNotEqual(
+                tag,
+                _checkpoint_storage_tag(
+                    pool,
+                    SimpleNamespace(
+                        buffer_info=info.buffer_info,
+                        layer_ids=tuple(reversed(info.layer_ids)),
+                    ),
+                ),
+            )
+            self.assertEqual(_mamba_layer_mapping(info, 2), {0: 0, 3: 1})
+            self.assertEqual(info.buffer_info.temporal.shape[:2], (2, 12))
+            self.assertIs(info.buffer_info.conv[0], pool.conv[0])
+            if codec:
+                self.assertIs(info.buffer_info.temporal, pool.temporal.packed)
+            else:
+                self.assertIs(info.buffer_info.temporal, pool.temporal.qdata)
+                self.assertIs(info.buffer_info.conv[1], pool.temporal.scale)
+        params.mtp_draft_mamba_pools = (active,)
+        with self.assertRaisesRegex(ValueError, "draft"):
+            _mamba_host_inputs(params, active)
+
+    def test_packed_load_back_uses_checkpoint_indices_only(self):
+        from unittest.mock import Mock
+
+        from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        for held in (False, True):
+            for success, anchor in (
+                (True, None),
+                (False, None),
+                (False, torch.tensor([9])),
+            ):
+                with self.subTest(held=held, success=success, anchor=anchor):
+                    kv = SimpleNamespace(
+                        holds_mamba=held,
+                        mamba_pool_idx=7 if held else None,
+                        mamba_cow_src_index=None,
+                        mamba_needs_clear=True,
+                    )
+                    req = SimpleNamespace(kv=kv, last_node=1, mamba_host_hit_length=1)
+                    slot = torch.tensor([5])
+                    ckpt = torch.tensor([32])
+                    storage = Mock()
+                    storage.take_state_slots.return_value = slot
+                    tree = Mock()
+                    tree.component_has_host_value_only.return_value = True
+                    tree.get_component_device_value.side_effect = lambda node, ct: (
+                        ckpt if node == 2 else anchor
+                    )
+                    comp = SimpleNamespace(
+                        tree_core=tree,
+                        component_type="mamba",
+                        quantizes_checkpoints=True,
+                        _state=lambda: (storage, 0),
+                    )
+                    comp._alloc_request_state_slot = lambda r: (
+                        MambaComponent._alloc_request_state_slot(comp, r)
+                    )
+                    comp.prepare_load_back = lambda *a, **kw: (
+                        MambaComponent.prepare_load_back(comp, *a, **kw)
+                    )
+                    comp.finalize_load_back = lambda *a: (
+                        MambaComponent.finalize_load_back(comp, *a)
+                    )
+                    cache = Mock(_components_tuple=(comp,))
+                    cache._load_back_transfers.return_value = success
+                    self.assertEqual(
+                        UnifiedRadixCache.load_back(cache, 2, req=req), success
+                    )
+                    self.assertIsNone(
+                        cache._load_back_transfers.call_args.kwargs["req"]
+                    )
+                    self.assertIs(kv.mamba_cow_src_index, ckpt if success else anchor)
+                    if success or anchor is not None:
+                        self.assertFalse(kv.mamba_needs_clear)
+                        self.assertEqual(kv.mamba_pool_idx, 7 if held else 5)
+                        storage.free_state_slots.assert_not_called()
+                    elif held:
+                        self.assertTrue(kv.mamba_needs_clear)
+                        self.assertEqual(kv.mamba_pool_idx, 7)
+                        storage.free_state_slots.assert_not_called()
+                    else:
+                        self.assertIsNone(kv.mamba_pool_idx)
+                        storage.free_state_slots.assert_called_once_with(0, slot)
+
     def test_codec_validation_and_layout(self):
         codec = MambaStateCodec("nvfp4", (32, 128, 128), torch.bfloat16)
         elements = 32 * 128 * 128
@@ -260,9 +394,33 @@ class TestNvfp4CheckpointServerArgs(unittest.TestCase):
                 )
             )
 
-        # 5. Incompatible features rejected in PR 1.
+        for fmt in ("nvfp4", "int8"):
+            args = ServerArgs(
+                model_path="dummy",
+                enable_hierarchical_cache=True,
+                mamba_checkpoint_format=fmt,
+            )
+            handle_int8_mamba_checkpoint(args)
+            self.assertEqual(resolution_result(args, "mamba_checkpoint_format"), fmt)
         for bad_kw, pattern in [
-            ({"enable_hierarchical_cache": True}, "--enable-hierarchical-cache"),
+            (
+                {
+                    "enable_hierarchical_cache": True,
+                    "hicache_storage_backend": "mooncake",
+                },
+                "optional file storage",
+            ),
+            (
+                {
+                    "enable_hierarchical_cache": True,
+                    "hicache_host_memory_mode": "buffer_only",
+                },
+                "optional file storage",
+            ),
+            (
+                {"enable_hierarchical_cache": True, "speculative_algorithm": "EAGLE"},
+                "non-speculative",
+            ),
             ({"radix_cache_backend": "custom"}, "--radix-cache-backend"),
             ({"enable_lmcache": True}, "--enable-lmcache"),
             ({"enable_unified_memory": True}, "--enable-unified-memory"),
@@ -275,6 +433,40 @@ class TestNvfp4CheckpointServerArgs(unittest.TestCase):
                         **bad_kw,
                     )
                 )
+
+    def test_checkpoint_hicache_layout(self):
+        from sglang.srt.arg_groups.hicache_hook import (
+            handle_hicache,
+            handle_hicache_ratio_default,
+        )
+        from sglang.srt.arg_groups.mamba_hook import handle_int8_mamba_checkpoint
+        from sglang.srt.arg_groups.overrides import resolution_result
+        from sglang.srt.server_args import ServerArgs
+
+        def check(**kw):
+            args = ServerArgs(model_path="dummy", enable_hierarchical_cache=True, **kw)
+            handle_hicache_ratio_default(args)
+            handle_int8_mamba_checkpoint(args)
+            handle_hicache(args)
+            return resolution_result(args, "hicache_mem_layout")
+
+        for layout in ("layer_first", "page_head", "page_unified"):
+            for flag in (
+                {"mamba_checkpoint_format": "nvfp4"},
+                {"enable_int8_mamba_checkpoint": True},
+            ):
+                with self.subTest(layout=layout, flag=flag):
+                    with self.assertRaisesRegex(ValueError, "--hicache-mem-layout"):
+                        check(hicache_mem_layout=layout, **flag)
+        self.assertEqual(
+            check(mamba_checkpoint_format="int8", hicache_io_backend="direct"),
+            "page_first_direct",
+        )
+        self.assertEqual(check(mamba_checkpoint_format="nvfp4"), "page_first")
+        self.assertEqual(
+            check(mamba_checkpoint_format="none", hicache_mem_layout="layer_first"),
+            "layer_first",
+        )
 
     def test_resolve_helpers(self):
         self.assertIsNone(resolve_mamba_checkpoint_format(None))
@@ -424,6 +616,242 @@ class TestNvfp4CheckpointTritonGPU(unittest.TestCase):
         finally:
             torch.cuda.synchronize()
             owner.close()
+
+    def test_hicache_unaligned_rows_and_reordered_pages(self):
+        from sglang.kernels.ops.mamba.transfer_mamba import transfer_kv_mamba_pf_lf
+
+        torch.manual_seed(200)
+        layers = 9
+        src = torch.tensor([3, 0, 2], device="cuda")
+        dst = torch.tensor([4, 2, 1], device="cuda")
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for width in (16, 32, 48, 64, 112, 128, 144, 16368, 16384, 16400, 442384):
+                with self.subTest(width=width):
+                    page = torch.randint(
+                        0,
+                        256,
+                        (4, layers, 1, width),
+                        dtype=torch.uint8,
+                        pin_memory=True,
+                    )
+                    result = torch.full(
+                        (layers, 6, width), 173, dtype=torch.uint8, device="cuda"
+                    )
+
+                    def copy():
+                        for layer in range(layers):
+                            transfer_kv_mamba_pf_lf(
+                                page,
+                                result[layer],
+                                src,
+                                dst,
+                                layer,
+                                width,
+                                layers * width,
+                            )
+
+                    copy()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=stream):
+                        copy()
+                    for _ in range(2):
+                        result.fill_(173)
+                        graph.replay()
+                        expected = torch.full(
+                            (layers, 6, width), 173, dtype=torch.uint8
+                        )
+                        expected[:, dst.cpu()] = page[src.cpu(), :, 0].transpose(0, 1)
+                        self.assertTrue(torch.equal(result.cpu(), expected))
+                        src.copy_(src.roll(1))
+                        dst.copy_(dst.roll(-1))
+
+    def _file_round_trip(self, host, pages):
+        import tempfile
+        from pathlib import Path
+
+        from sglang.srt.mem_cache.hicache_storage import (
+            HiCacheFile,
+            HiCacheStorageConfig,
+            PoolName,
+        )
+
+        cfg = HiCacheStorageConfig(
+            tp_rank=0,
+            tp_size=1,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=False,
+            enable_storage_metrics=False,
+            is_page_first_layout=True,
+            model_name="test",
+        )
+        with tempfile.TemporaryDirectory() as path:
+            from unittest.mock import patch
+
+            with patch.dict(
+                "os.environ", {"SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR": path}
+            ):
+                store = HiCacheFile(cfg, file_path=path)
+            self.assertEqual(store.file_path, path)
+            try:
+                for slot in pages.tolist():
+                    key = str(slot)
+                    expected = host.get_data_page(slot).clone()
+                    self.assertTrue(store._write_page(PoolName.MAMBA, key, host, slot))
+                    host.set_from_flat_data_page(slot, torch.zeros_like(expected))
+                    self.assertTrue(store._read_page(PoolName.MAMBA, key, host, slot))
+                    self.assertTrue(torch.equal(host.get_data_page(slot), expected))
+                for page in Path(path).glob("*.bin"):
+                    page.write_bytes(b"x")
+                self.assertFalse(store._read_page(PoolName.MAMBA, key, host, slot))
+                self.assertTrue(torch.equal(host.get_data_page(slot), expected))
+            finally:
+                store.close()
+
+    def test_hicache_packed_eviction_and_repeated_load(self):
+        from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+
+        torch.manual_seed(17)
+        for fmt in ("nvfp4", "int8", "int8_fp32", "int8_fp16"):
+            for backend in ("kernel", "direct"):
+                with self.subTest(fmt=fmt, backend=backend):
+                    layers = 3
+                    dtype = torch.bfloat16
+                    ssm_dtype = {
+                        "int8_fp32": torch.float32,
+                        "int8_fp16": torch.float16,
+                    }.get(fmt, dtype)
+                    codec = (
+                        MambaStateCodec("nvfp4", (4, 32, 64), dtype)
+                        if fmt == "nvfp4"
+                        else None
+                    )
+                    pool = MambaCheckpointPool(
+                        num_layers=layers,
+                        num_slots=8,
+                        num_heads=4,
+                        head_v_dim=32,
+                        head_k_dim=64,
+                        conv_shapes=[(24, 3)],
+                        conv_dtype=dtype,
+                        device="cuda",
+                        temporal_dtype=ssm_dtype,
+                        codec=codec,
+                    )
+                    if codec:
+                        from sglang.srt.mem_cache.ple_state_pool import (
+                            NGramPool,
+                            PLECheckpoint,
+                            ShortConvPool,
+                        )
+
+                        ple_conv = ShortConvPool(
+                            size=8,
+                            layer_ids=[1, 7],
+                            state_shape=(8, 9),
+                            dtype=dtype,
+                            device="cuda",
+                        )
+                        history = NGramPool(
+                            size=8, context_len=2, eos_token_id=17, device="cuda"
+                        )
+                        pool.ple = PLECheckpoint(ple_conv, history, pool.num_slots)
+                        ple_conv.conv_state.normal_()
+                        history.context.random_(2**24, 2**30)
+                    info = pool.hicache_buffers()
+                    host = MambaPoolHost(
+                        info,
+                        2.0,
+                        0,
+                        device_capacity=pool.num_slots,
+                        layout="page_first"
+                        if backend == "kernel"
+                        else "page_first_direct",
+                    )
+                    # Keep mmap registrations live until destroy() unregisters
+                    # them, including on subtest failure.
+                    self.addCleanup(host.destroy)
+                    self.assertEqual(
+                        host.get_size_per_token() * pool.num_slots,
+                        pool.host_capacity_bytes,
+                    )
+                    self.assertEqual(
+                        sum(t.nbytes for t in host.get_hybrid_pool_buffer()),
+                        host.get_size_per_token() * host.size,
+                    )
+                    state = SimpleNamespace(
+                        temporal=torch.randn(
+                            layers, 8, 4, 32, 64, device="cuda", dtype=ssm_dtype
+                        ),
+                        conv=[
+                            torch.randn(layers, 8, 24, 3, device="cuda", dtype=dtype)
+                        ],
+                    )
+                    active = SimpleNamespace(mamba_cache=state)
+                    src = torch.tensor([3, 1], device="cuda")
+                    dst = torch.tensor([5, 7], device="cuda")
+                    ids = pool.alloc(2)
+                    pool.store_from_active(active, src, ids)
+                    pool.load_to_active(active, ids, dst)
+                    expected = state.temporal[:, dst].clone()
+                    tensors = (info.temporal, *info.conv)
+                    rows = [t[:, ids].clone() for t in tensors]
+                    pages = host.alloc(2)
+                    h = pages.cuda() if backend == "kernel" else pages
+                    d = ids if backend == "kernel" else ids.cpu()
+                    io = torch.cuda.Stream()
+                    io.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(io):
+                        host.backup_from_device_all_layer(pool, h, d, backend)
+                    torch.cuda.current_stream().wait_stream(io)
+                    torch.cuda.synchronize()
+                    self._file_round_trip(host, pages)
+                    pool.free(ids)
+                    for _ in range(3):
+                        new = pool.alloc(2)
+                        for t in tensors:
+                            t.zero_()
+                        for extra in info.extra_checkpoint_buffers:
+                            extra.zero_()
+                        state.temporal[:, dst] = 0
+                        state.conv[0][:, dst] = 0
+                        d = new if backend == "kernel" else new.cpu()
+                        io.wait_stream(torch.cuda.current_stream())
+                        with torch.cuda.stream(io):
+                            for layer in range(layers):
+                                host.load_to_device_per_layer(
+                                    pool, h, d, layer, backend
+                                )
+                        torch.cuda.current_stream().wait_stream(io)
+                        for row, t in zip(rows, tensors):
+                            self.assertTrue(
+                                torch.equal(
+                                    row.view(torch.uint8), t[:, new].view(torch.uint8)
+                                )
+                            )
+                        pool.load_to_active(active, new, dst)
+                        self.assertTrue(torch.equal(expected, state.temporal[:, dst]))
+                        self.assertTrue(
+                            torch.equal(state.conv[0][:, src], state.conv[0][:, dst])
+                        )
+                        if codec:
+                            self.assertTrue(
+                                torch.equal(
+                                    ple_conv.conv_state[:, src],
+                                    ple_conv.conv_state[:, dst],
+                                )
+                            )
+                            self.assertTrue(
+                                torch.equal(history.context[src], history.context[dst])
+                            )
+                        pool.free(new)
+                    host.free(pages)
+                    self.assertEqual(host.available_size(), host.size)
+                    self.assertEqual(pool.available_size(), pool.num_slots)
 
     def test_triton_matches_pytorch_reference_bit_exact(self):
         torch.manual_seed(123)

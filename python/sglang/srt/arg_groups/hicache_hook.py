@@ -144,6 +144,18 @@ def handle_hicache(server_args: Any):
     # Step 3: DCP compatibility for the L2 (device<->host) path.
     resolve_hicache_dcp_compatibility(server_args)
 
+    # Check the resolved layout. Split KV layouts use page_first_direct for
+    # the state pool in hybrid_pool_assembler._state_host_layout().
+    if (
+        cfg.enable_hierarchical_cache
+        and cfg.mamba_checkpoint_format in ("nvfp4", "int8")
+        and cfg.hicache_mem_layout in ("layer_first", "page_head", "page_unified")
+    ):
+        raise ValueError(
+            "Compressed Mamba HiCache does not support --hicache-mem-layout "
+            f"{cfg.hicache_mem_layout}. Use page_first or page_first_direct."
+        )
+
 
 def handle_hicache_ratio_default(server_args: Any):
     """Default the host/device ratio per host memory mode.

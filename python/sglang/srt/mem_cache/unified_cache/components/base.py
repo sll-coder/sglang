@@ -173,6 +173,9 @@ class PrepareLoadBackResult:
 
     # Freshly allocated device mamba slot, recovered on failure.
     allocated_mamba_slot: Optional[torch.Tensor] = None
+    # Packed H2D restores the tree checkpoint. Defer the private BF16
+    # copy until the runner has waited for the corresponding layer events.
+    mamba_checkpoint_node: Optional[NodeId] = None
 
 
 class BufferLoadBackContext:
